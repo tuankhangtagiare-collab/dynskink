@@ -1,0 +1,8 @@
+[package]
+name = "drawing-core"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance drawing smoothing, simplification, spatial indexing, and 2D geometry helpers for DynSkink (WASM-ready)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]

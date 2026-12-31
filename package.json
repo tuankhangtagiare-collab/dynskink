@@ -1,0 +1,16 @@
+{
+  "name": "dynskink",
+  "private": true,
+  "version": "0.1.0-dev",
+  "description": "DynSkink - Professional Digital Teaching Board (Offline-first, No AI, No Login)",
+  "scripts": {
+    "dev": "pnpm --filter web dev",
+    "build": "pnpm --filter web build",
+    "typecheck": "pnpm --filter web typecheck",
+    "test": "pnpm --filter web test",
+    "test:rust": "cargo test --manifest-path crates/drawing-core/Cargo.toml"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
