@@ -85,6 +85,9 @@ export type BoardStore = {
   shapeFillColor: string;
   shapeStrokeWidth: number;
   shapeShowMeasurements: boolean;
+  shapeLineStyle: 'solid' | 'dashed' | 'dotted';
+  shapeAutoLabel: boolean;
+  touchOnlyScroll: boolean;
   activeLayerId: string;
 
   // Selection & Camera
@@ -139,7 +142,8 @@ export type BoardStore = {
   setEraserMode: (mode: EraserMode) => void;
   setEraserSize: (size: number) => void;
   setActiveShapeType: (shape: ShapeType) => void;
-  setShapeStyle: (partial: Partial<{ fillColor: string; strokeWidth: number; showMeasurements: boolean }>) => void;
+  setShapeStyle: (partial: Partial<{ fillColor: string; strokeWidth: number; showMeasurements: boolean; lineStyle: 'solid' | 'dashed' | 'dotted'; autoLabel: boolean }>) => void;
+  setTouchOnlyScroll: (val: boolean) => void;
   setActiveLayerId: (layerId: string) => void;
 
   // Camera
@@ -150,6 +154,8 @@ export type BoardStore = {
   // Page Mutations
   commitStroke: (stroke: Stroke) => void;
   commitStrokesBatch: (updater: (strokes: Stroke[], objects: CanvasObject[]) => BoardSnapshot) => void;
+  previewReplacePageData: (strokes: Stroke[], objects: CanvasObject[]) => void;
+  commitEraseHistory: (before: BoardSnapshot) => void;
   addObject: (obj: CanvasObject) => void;
   updateObject: (id: string, partial: Partial<CanvasObject>) => void;
   updateSelectedTransform: (dx: number, dy: number) => void;
@@ -265,10 +271,13 @@ export const useBoardStore = create<BoardStore>((set, get) => ({
   penPresets: DEFAULT_PEN_PRESETS,
   eraserMode: 'stroke',
   eraserSize: 22,
-  activeShapeType: 'rectangle',
+  activeShapeType: 'segment',
   shapeFillColor: 'transparent',
   shapeStrokeWidth: 2.5,
   shapeShowMeasurements: true,
+  shapeLineStyle: 'solid',
+  shapeAutoLabel: true,
+  touchOnlyScroll: false,
   activeLayerId: 'layer-content',
 
   selectedStrokeIds: [],
@@ -398,7 +407,10 @@ export const useBoardStore = create<BoardStore>((set, get) => ({
       shapeFillColor: partial.fillColor ?? s.shapeFillColor,
       shapeStrokeWidth: partial.strokeWidth ?? s.shapeStrokeWidth,
       shapeShowMeasurements: partial.showMeasurements ?? s.shapeShowMeasurements,
+      shapeLineStyle: partial.lineStyle ?? s.shapeLineStyle,
+      shapeAutoLabel: partial.autoLabel ?? s.shapeAutoLabel,
     })),
+  setTouchOnlyScroll: (touchOnlyScroll) => set({ touchOnlyScroll }),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
 
   setZoom: (zoom) => set({ zoom: Math.max(0.45, Math.min(2.5, zoom)) }),
@@ -420,6 +432,31 @@ export const useBoardStore = create<BoardStore>((set, get) => ({
       const page = state.getActivePage();
       const next = updater(page.strokes, page.objects);
       return syncPageHistory(state, page.id, next);
+    }),
+
+  previewReplacePageData: (strokes, objects) =>
+    set((state) => {
+      const pageId = state.lesson.activePageId;
+      const pages = state.lesson.pages.map((p) =>
+        p.id === pageId ? { ...p, strokes, objects } : p
+      );
+      return {
+        lesson: { ...state.lesson, pages, updatedAt: Date.now() },
+        saveStatus: 'dirty',
+      };
+    }),
+
+  commitEraseHistory: (before) =>
+    set((state) => {
+      const page = state.getActivePage();
+      const after: BoardSnapshot = { strokes: page.strokes, objects: page.objects };
+      const existing = state.historyByPage[page.id] ?? createHistory<BoardSnapshot>(before, state.settings.maxHistorySteps);
+      const baseHist = { ...existing, present: before };
+      const nextHist = pushHistory(baseHist, after);
+      return {
+        historyByPage: { ...state.historyByPage, [page.id]: nextHist },
+        saveStatus: 'dirty',
+      };
     }),
 
   addObject: (obj) =>
@@ -452,8 +489,14 @@ export const useBoardStore = create<BoardStore>((set, get) => ({
       });
       const objects = page.objects.map((o) => {
         if (!oSet.has(o.id) || o.locked) return o;
-        if (o.type === 'shape' && o.x2 !== undefined && o.y2 !== undefined) {
-          return { ...o, x: o.x + dx, y: o.y + dy, x2: o.x2 + dx, y2: o.y2 + dy };
+        if (o.type === 'shape') {
+          return {
+            ...o,
+            x: o.x + dx,
+            y: o.y + dy,
+            ...(o.x2 !== undefined && o.y2 !== undefined ? { x2: o.x2 + dx, y2: o.y2 + dy } : {}),
+            ...(o.x3 !== undefined && o.y3 !== undefined ? { x3: o.x3 + dx, y3: o.y3 + dy } : {}),
+          };
         }
         return { ...o, x: o.x + dx, y: o.y + dy };
       });
@@ -496,13 +539,26 @@ export const useBoardStore = create<BoardStore>((set, get) => ({
       const pts = st.points.map((p) => ({ ...p, x: p.x + 24, y: p.y + 24 }));
       return { ...st, id: uid('st'), locked: false, points: pts, bbox: computeStrokeBBox(pts, st.width) };
     });
-    const newObjs: CanvasObject[] = state.clipboard.objects.map((o) => ({
-      ...o,
-      id: uid('obj'),
-      locked: false,
-      x: o.x + 24,
-      y: o.y + 24,
-    }));
+    const newObjs: CanvasObject[] = state.clipboard.objects.map((o) => {
+      if (o.type === 'shape') {
+        return {
+          ...o,
+          id: uid('obj'),
+          locked: false,
+          x: o.x + 24,
+          y: o.y + 24,
+          ...(o.x2 !== undefined && o.y2 !== undefined ? { x2: o.x2 + 24, y2: o.y2 + 24 } : {}),
+          ...(o.x3 !== undefined && o.y3 !== undefined ? { x3: o.x3 + 24, y3: o.y3 + 24 } : {}),
+        };
+      }
+      return {
+        ...o,
+        id: uid('obj'),
+        locked: false,
+        x: o.x + 24,
+        y: o.y + 24,
+      };
+    });
     set({
       ...syncPageHistory(state, page.id, {
         strokes: [...page.strokes, ...newStrokes],

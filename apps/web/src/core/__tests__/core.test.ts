@@ -34,8 +34,15 @@ import {
 } from '@/core/defaults';
 import { escapeXml, sanitizeHTML, sanitizeJSONObject } from '@/core/sanitize';
 import { useBoardStore } from '@/core/boardStore';
-import { splitStrokeByEraser } from '@/modules/selection/eraserEngine';
-import type { StrokePoint } from '@/core/types';
+import { eraseAlongSegment, splitStrokeByEraser } from '@/modules/selection/eraserEngine';
+import {
+  computeBisectorGeometry,
+  computeLineLineIntersection,
+  computeParallelFromLine,
+  computePerpendicularFromLine,
+  getNextPointLabel,
+} from '@/modules/shapes/geoEngine';
+import type { ShapeObject, StrokePoint } from '@/core/types';
 
 const pt = (x: number, y: number): StrokePoint => ({
   x,
@@ -276,3 +283,99 @@ describe('Security Sanitization & Long Note Mode', () => {
     expect(useBoardStore.getState().lesson.pages[0].height).toBe(LONG_NOTE_INITIAL_HEIGHT + 1000);
   });
 });
+
+describe('GeoGebra Geometry Engine & Fast-Swipe Eraser', () => {
+  it('computes exact line-line intersection respecting segment bounds', () => {
+    const s1 = { objId: '1', kind: 'segment' as const, x1: 0, y1: 0, x2: 100, y2: 100 };
+    const s2 = { objId: '2', kind: 'segment' as const, x1: 0, y1: 100, x2: 100, y2: 0 };
+    const hit = computeLineLineIntersection(s1, s2);
+    expect(hit?.x).toBeCloseTo(50, 4);
+    expect(hit?.y).toBeCloseTo(50, 4);
+
+    // Parallel segments -> null
+    const p1 = { objId: '3', kind: 'segment' as const, x1: 0, y1: 0, x2: 100, y2: 0 };
+    const p2 = { objId: '4', kind: 'segment' as const, x1: 0, y1: 20, x2: 100, y2: 20 };
+    expect(computeLineLineIntersection(p1, p2)).toBeNull();
+  });
+
+  it('computes exact angle bisector, perpendicular foot, and parallel line', () => {
+    // 90° angle at origin B(0,0) between A(100,0) and C(0,100)
+    const bis = computeBisectorGeometry({ x: 100, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 100 });
+    expect(bis.angleDeg).toBeCloseTo(90, 3);
+    expect(bis.dirX).toBeCloseTo(Math.SQRT1_2, 4);
+    expect(bis.dirY).toBeCloseTo(Math.SQRT1_2, 4);
+
+    // Foot of P(40, 50) onto horizontal line y = 0 is (40, 0)
+    const perp = computePerpendicularFromLine(0, 0, 100, 0, { x: 40, y: 50 });
+    expect(perp.foot.x).toBeCloseTo(40, 4);
+    expect(perp.foot.y).toBeCloseTo(0, 4);
+
+    // Parallel to horizontal line through (20, 80) stays at y = 80
+    const para = computeParallelFromLine(0, 0, 100, 0, { x: 20, y: 80 });
+    expect(para.ay).toBeCloseTo(80, 4);
+    expect(para.by).toBeCloseTo(80, 4);
+  });
+
+  it('assigns next unused uppercase point label', () => {
+    const mkPt = (label: string): ShapeObject => ({
+      id: `p_${label}`,
+      type: 'shape',
+      shapeType: 'point',
+      layerId: 'layer-content',
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      rotation: 0,
+      opacity: 1,
+      strokeColor: '#000',
+      fillColor: '#000',
+      strokeWidth: 2,
+      label,
+      timestamp: 0,
+    });
+    expect(getNextPointLabel([])).toBe('A');
+    expect(getNextPointLabel([mkPt('A'), mkPt('B')])).toBe('C');
+    expect(getNextPointLabel([mkPt('A'), mkPt('C')])).toBe('B');
+  });
+
+  it('eraseAlongSegment catches both strokes and shapes along a fast swipe', () => {
+    const stroke = {
+      id: 'st1',
+      layerId: 'layer-content',
+      penType: 'ballpoint' as const,
+      color: '#000',
+      opacity: 1,
+      width: 3,
+      smoothing: 0,
+      stabilization: 0,
+      points: [pt(50, 0), pt(50, 100)],
+      bbox: computeStrokeBBox([pt(50, 0), pt(50, 100)], 3),
+      timestamp: 0,
+    };
+    const seg: ShapeObject = {
+      id: 'seg1',
+      type: 'shape',
+      shapeType: 'segment',
+      layerId: 'layer-content',
+      x: 150,
+      y: 0,
+      x2: 150,
+      y2: 100,
+      width: 0,
+      height: 100,
+      rotation: 0,
+      opacity: 1,
+      strokeColor: '#000',
+      fillColor: 'transparent',
+      strokeWidth: 2.5,
+      timestamp: 0,
+    };
+    // Fast horizontal swipe jumping straight from x=0 to x=200 at y=50
+    const res = eraseAlongSegment('stroke', [stroke], [seg], 0, 50, 200, 50, 12);
+    expect(res.changed).toBe(true);
+    expect(res.strokes.length).toBe(0);
+    expect(res.objects.length).toBe(0);
+  });
+});
+

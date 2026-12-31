@@ -21,7 +21,11 @@ export const FloatingWindow: React.FC<Props> = ({ win, children }) => {
     if ((e.target as HTMLElement).closest('button')) return;
     focusWindow(win.id);
     if (win.maximized) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari / synthetic pointer events
+    }
     dragRef.current = { sx: e.clientX, sy: e.clientY, ox: win.x, oy: win.y };
   };
 
@@ -29,7 +33,7 @@ export const FloatingWindow: React.FC<Props> = ({ win, children }) => {
     if (!dragRef.current) return;
     const dx = e.clientX - dragRef.current.sx;
     const dy = e.clientY - dragRef.current.sy;
-    const nx = Math.max(0, Math.min(window.innerWidth - 160, dragRef.current.ox + dx));
+    const nx = Math.max(0, Math.min(window.innerWidth - 120, dragRef.current.ox + dx));
     const ny = Math.max(0, Math.min(window.innerHeight - 60, dragRef.current.oy + dy));
     updateWindow(win.id, { x: nx, y: ny });
   };
@@ -47,14 +51,18 @@ export const FloatingWindow: React.FC<Props> = ({ win, children }) => {
   const onResizeDown = (e: React.PointerEvent) => {
     e.stopPropagation();
     focusWindow(win.id);
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     resizeRef.current = { sx: e.clientX, sy: e.clientY, ow: win.width, oh: win.height };
   };
 
   const onResizeMove = (e: React.PointerEvent) => {
     if (!resizeRef.current) return;
-    const nw = Math.max(300, resizeRef.current.ow + (e.clientX - resizeRef.current.sx));
-    const nh = Math.max(220, resizeRef.current.oh + (e.clientY - resizeRef.current.sy));
+    const nw = Math.max(280, Math.min(window.innerWidth - 8, resizeRef.current.ow + (e.clientX - resizeRef.current.sx)));
+    const nh = Math.max(220, Math.min(window.innerHeight - 40, resizeRef.current.oh + (e.clientY - resizeRef.current.sy)));
     updateWindow(win.id, { width: nw, height: nh });
   };
 
@@ -68,13 +76,20 @@ export const FloatingWindow: React.FC<Props> = ({ win, children }) => {
     }
   };
 
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const safeW = win.minimized ? Math.min(260, vw - 16) : Math.min(win.width, vw - 16);
+  const safeH = win.minimized ? 38 : Math.min(win.height, vh - 96);
+  const safeX = Math.max(8, Math.min(win.x, vw - safeW - 8));
+  const safeY = Math.max(48, Math.min(win.y, vh - 60));
+
   const style: React.CSSProperties = win.maximized
-    ? { left: 8, top: 48, width: 'calc(100vw - 16px)', height: 'calc(100vh - 82px)', zIndex: win.pinned ? win.zIndex + 200 : win.zIndex }
+    ? { left: 8, top: 88, width: 'calc(100vw - 16px)', height: 'calc(100dvh - 104px)', zIndex: win.pinned ? win.zIndex + 200 : win.zIndex }
     : {
-        left: win.x,
-        top: win.y,
-        width: win.minimized ? 260 : win.width,
-        height: win.minimized ? 38 : win.height,
+        left: safeX,
+        top: safeY,
+        width: safeW,
+        height: safeH,
         zIndex: win.pinned ? win.zIndex + 200 : win.zIndex,
       };
 

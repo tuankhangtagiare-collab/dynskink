@@ -120,12 +120,67 @@ export const DocumentScrollCanvas: React.FC = () => {
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
+    let gestureStartZoom = 1;
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+
     const onNativeWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) e.preventDefault();
     };
+
+    // macOS / iPadOS Safari trackpad & touchscreen gesture events
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = useBoardStore.getState().zoom;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const scale = (e as Event & { scale?: number }).scale ?? 1;
+      setZoom(gestureStartZoom * scale);
+    };
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+    };
+
+    // Standard 2-finger touch pinch zoom (iPad, iPhone, Android)
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const dx = e.touches[1].clientX - e.touches[0].clientX;
+        const dy = e.touches[1].clientY - e.touches[0].clientY;
+        pinchStartDist = Math.hypot(dx, dy);
+        pinchStartZoom = useBoardStore.getState().zoom;
+      }
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && pinchStartDist > 10) {
+        e.preventDefault();
+        const dx = e.touches[1].clientX - e.touches[0].clientX;
+        const dy = e.touches[1].clientY - e.touches[0].clientY;
+        const dist = Math.hypot(dx, dy);
+        setZoom(pinchStartZoom * (dist / pinchStartDist));
+      }
+    };
+    const onTouchEnd = () => {
+      pinchStartDist = 0;
+    };
+
     el.addEventListener('wheel', onNativeWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onNativeWheel);
-  }, []);
+    el.addEventListener('gesturestart', onGestureStart, { passive: false });
+    el.addEventListener('gesturechange', onGestureChange, { passive: false });
+    el.addEventListener('gestureend', onGestureEnd, { passive: false });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+      el.removeEventListener('gesturestart', onGestureStart);
+      el.removeEventListener('gesturechange', onGestureChange);
+      el.removeEventListener('gestureend', onGestureEnd);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+    };
+  }, [setZoom]);
 
   // Crop Action Bar handlers
   const handleExtractMovable = () => {
@@ -237,7 +292,8 @@ export const DocumentScrollCanvas: React.FC = () => {
       data-doc-scroller="true"
       onScroll={handleScroll}
       onWheel={handleWheel}
-      className="relative h-full w-full overflow-auto bg-[#e5e9f0] py-6 px-4 sm:px-8"
+      style={{ WebkitOverflowScrolling: 'touch' }}
+      className="relative h-full w-full overflow-auto overscroll-contain bg-[#e5e9f0] py-6 px-3 sm:px-8"
     >
       <div className="mx-auto flex w-fit min-w-full flex-col items-center gap-6">
         {pages.map((page, idx) => (

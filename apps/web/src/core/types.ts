@@ -52,14 +52,20 @@ export type EraserMode =
 
 export type ShapeType =
   | 'point'
+  | 'intersection'
   | 'line'
   | 'segment'
   | 'ray'
+  | 'vector'
+  | 'double-arrow'
+  | 'perpendicular'
+  | 'parallel'
   | 'circle'
   | 'arc'
   | 'ellipse'
   | 'triangle'
   | 'right-triangle'
+  | 'isosceles-triangle'
   | 'square'
   | 'rectangle'
   | 'rhombus'
@@ -175,6 +181,9 @@ export type ShapeObject = BaseObject & {
   label?: string;
   x2?: number;
   y2?: number;
+  x3?: number;
+  y3?: number;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
 };
 
 export type TextObject = BaseObject & {

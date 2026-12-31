@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { useBoardStore } from '@/core/boardStore';
+import { useBoardStore, type BoardSnapshot } from '@/core/boardStore';
 import { renderPaper } from '@/modules/paper/paperRenderer';
 import {
   recognizeGeometricShape,
@@ -9,12 +9,22 @@ import {
   stabilizePoint,
 } from '@/modules/drawing/strokeEngine';
 import {
-  eraseAtPoint,
+  eraseAlongSegment,
   eraseByLasso,
   eraseObjectsByArea,
   eraseStrokesByArea,
 } from '@/modules/selection/eraserEngine';
 import { renderCanvasObject, renderShapeObject } from '@/modules/shapes/shapeRenderer';
+import {
+  type SnapTarget,
+  computeParallelFromLine,
+  computePerpendicularFromLine,
+  findAllIntersections,
+  findNearestLinearObject,
+  findSnapTarget,
+  getNextPointLabel,
+  lineStyleToDash,
+} from '@/modules/shapes/geoEngine';
 import {
   SpatialIndex,
   bboxIntersects,
@@ -23,7 +33,7 @@ import {
   pointInPolygon,
 } from '@/core/spatialIndex';
 import { uid } from '@/core/defaults';
-import type { BBox, Page, ShapeObject, Stroke, StrokePoint } from '@/core/types';
+import type { BBox, Page, Point, ShapeObject, ShapeType, Stroke, StrokePoint } from '@/core/types';
 import { GeometryOverlay } from '@/modules/geometry-tools/GeometryOverlay';
 import { PX_PER_CM, snapPointToRulerEdge } from '@/modules/geometry-tools/geometryMath';
 
@@ -32,6 +42,41 @@ type LaserTrail = { points: StrokePoint[]; color: string; width: number; created
 type Props = {
   page: Page;
   isSecondary?: boolean;
+};
+
+const TWO_TAP_OR_DRAG_SHAPES = new Set<ShapeType>(['segment', 'line', 'ray', 'vector', 'double-arrow']);
+
+function computeSafeDpr(w: number, h: number): number {
+  const base = Math.max(1, Math.min(window.devicePixelRatio || 1, 2.5));
+  const maxDim = 4096;
+  const maxArea = 8_000_000;
+  const dimCap = maxDim / Math.max(1, w, h);
+  const areaCap = Math.sqrt(maxArea / Math.max(1, w * h));
+  return Math.max(1, Math.min(base, dimCap, areaCap));
+}
+
+function safeSetPointerCapture(el: Element, pointerId: number): void {
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {
+    // Safari / synthetic pointer events may throw
+  }
+}
+
+function safeReleasePointerCapture(el: Element, pointerId: number): void {
+  try {
+    el.releasePointerCapture(pointerId);
+  } catch {
+    // ignore
+  }
+}
+
+const SNAP_COLORS: Record<SnapTarget['kind'], string> = {
+  point: '#16a34a',
+  intersection: '#ea580c',
+  midpoint: '#7c3aed',
+  vertex: '#2563eb',
+  'on-curve': '#0284c7',
 };
 
 export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
@@ -56,9 +101,22 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
   const rafLaserRef = useRef<number | null>(null);
   const fpsRef = useRef<{ frames: number; last: number }>({ frames: 0, last: performance.now() });
 
+  // GeoGebra hover/snap & multi-step construction refs (zero React re-renders!)
+  const hoverWorldRef = useRef<Point | null>(null);
+  const snapTargetRef = useRef<SnapTarget | null>(null);
+  const geoStepPointsRef = useRef<Point[]>([]);
+  const geoRefLineRef = useRef<{ obj: ShapeObject; x1: number; y1: number; x2: number; y2: number } | null>(null);
+
+  // Single-step Undo & capsule sweep eraser refs
+  const eraserBeforeRef = useRef<BoardSnapshot | null>(null);
+  const eraserDirtyRef = useRef(false);
+  const lastErasePosRef = useRef<Point | null>(null);
+
   const zoom = useBoardStore((s) => s.zoom);
   const activePageId = useBoardStore((s) => s.lesson.activePageId);
   const activeTool = useBoardStore((s) => s.activeTool);
+  const activeShapeType = useBoardStore((s) => s.activeShapeType);
+  const touchOnlyScroll = useBoardStore((s) => s.touchOnlyScroll);
   const selectedStrokeIds = useBoardStore((s) => s.selectedStrokeIds);
   const selectedObjectIds = useBoardStore((s) => s.selectedObjectIds);
   const curtainActive = useBoardStore((s) => s.curtainActive);
@@ -91,14 +149,13 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     [pageW, pageH]
   );
 
-  // Render Paper Layer at safe HiDPI resolution (capped for tall Long Note sheets)
+  // Render Paper Layer at safe HiDPI resolution (capped for Safari/WebKit & tall Long Note sheets)
   const drawPaperLayer = useCallback(() => {
     const c = paperCanvasRef.current;
     if (!c) return;
     const ctx = c.getContext('2d');
     if (!ctx) return;
-    const maxSafeDpr = Math.min(2.5, 16000 / Math.max(pageW, pageH));
-    const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, maxSafeDpr));
+    const dpr = computeSafeDpr(pageW, pageH);
     const bw = Math.round(pageW * dpr);
     const bh = Math.round(pageH * dpr);
     if (c.width !== bw) c.width = bw;
@@ -122,8 +179,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     if (!c) return;
     const ctx = c.getContext('2d');
     if (!ctx) return;
-    const maxSafeDpr = Math.min(2.5, 16000 / Math.max(pageW, pageH));
-    const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, maxSafeDpr));
+    const dpr = computeSafeDpr(pageW, pageH);
     const bw = Math.round(pageW * dpr);
     const bh = Math.round(pageH * dpr);
     if (c.width !== bw) c.width = bw;
@@ -163,7 +219,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     if (!c) return;
     const ctx = c.getContext('2d');
     if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = computeSafeDpr(pageW, pageH);
     const bw = Math.round(pageW * dpr);
     const bh = Math.round(pageH * dpr);
     if (c.width !== bw) c.width = bw;
@@ -276,11 +332,17 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     drawOverlayLayer();
   }, [drawOverlayLayer]);
 
-  // Spacebar Pan tracking
+  // Spacebar Pan + Escape cancel multi-step construction tracking
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
-        spaceHeldRef.current = true;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.code === 'Space') spaceHeldRef.current = true;
+      if (e.code === 'Escape') {
+        geoStepPointsRef.current = [];
+        geoRefLineRef.current = null;
+        dragBoxRef.current = null;
+        lassoRef.current = [];
+        scheduleActiveDraw();
       }
     };
     const up = (e: KeyboardEvent) => {
@@ -294,6 +356,14 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     };
   }, []);
 
+  // Reset multi-step geometry state when switching tool or shape type
+  useEffect(() => {
+    geoStepPointsRef.current = [];
+    geoRefLineRef.current = null;
+    snapTargetRef.current = null;
+    scheduleActiveDraw();
+  }, [activeTool, activeShapeType]);
+
   // Schedule active canvas redraw using requestAnimationFrame (ZERO React re-renders!)
   const scheduleActiveDraw = useCallback(() => {
     if (rafActiveRef.current !== null) return;
@@ -303,8 +373,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       if (!c) return;
       const ctx = c.getContext('2d');
       if (!ctx) return;
-      const maxSafeDpr = Math.min(2.5, 16000 / Math.max(pageW, pageH));
-      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, maxSafeDpr));
+      const dpr = computeSafeDpr(pageW, pageH);
       const bw = Math.round(pageW * dpr);
       const bh = Math.round(pageH * dpr);
       if (c.width !== bw) c.width = bw;
@@ -315,6 +384,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       ctx.clearRect(0, 0, pageW, pageH);
 
       const st = useBoardStore.getState();
+      const dash = lineStyleToDash(st.shapeLineStyle);
 
       // Active stroke preview
       if (activePointsRef.current.length > 0 && st.activeTool === 'pen') {
@@ -339,6 +409,170 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
         }
       }
 
+      // Highlighted reference line for perpendicular / parallel construction
+      if (st.activeTool === 'shape' && geoRefLineRef.current) {
+        const ref = geoRefLineRef.current;
+        ctx.save();
+        ctx.strokeStyle = '#0ea5e9';
+        ctx.lineWidth = 4.5;
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.moveTo(ref.x1, ref.y1);
+        ctx.lineTo(ref.x2, ref.y2);
+        ctx.stroke();
+        ctx.restore();
+
+        // Live preview passing through hovered/snapped point
+        const cur = snapTargetRef.current ?? hoverWorldRef.current;
+        if (cur && (st.activeShapeType === 'perpendicular' || st.activeShapeType === 'parallel')) {
+          if (st.activeShapeType === 'perpendicular') {
+            const g = computePerpendicularFromLine(ref.x1, ref.y1, ref.x2, ref.y2, cur);
+            renderShapeObject(ctx, {
+              id: '__preview_perp__',
+              type: 'shape',
+              shapeType: 'perpendicular',
+              layerId: st.activeLayerId,
+              x: g.ax,
+              y: g.ay,
+              x2: g.bx,
+              y2: g.by,
+              x3: g.foot.x,
+              y3: g.foot.y,
+              width: g.bx - g.ax,
+              height: g.by - g.ay,
+              rotation: 0,
+              opacity: 0.78,
+              strokeColor: st.penColor,
+              fillColor: 'transparent',
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: 0,
+            });
+          } else {
+            const g = computeParallelFromLine(ref.x1, ref.y1, ref.x2, ref.y2, cur);
+            renderShapeObject(ctx, {
+              id: '__preview_para__',
+              type: 'shape',
+              shapeType: 'parallel',
+              layerId: st.activeLayerId,
+              x: g.ax,
+              y: g.ay,
+              x2: g.bx,
+              y2: g.by,
+              width: g.bx - g.ax,
+              height: g.by - g.ay,
+              rotation: 0,
+              opacity: 0.78,
+              strokeColor: st.penColor,
+              fillColor: 'transparent',
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: 0,
+            });
+          }
+        }
+      }
+
+      // Multi-tap preview (bisector, angle, 2-tap segment/line/ray/vector/midpoint)
+      const steps = geoStepPointsRef.current;
+      const curPt = snapTargetRef.current ?? hoverWorldRef.current;
+      if (st.activeTool === 'shape' && steps.length > 0 && !dragBoxRef.current) {
+        // Draw already-picked anchor dots
+        ctx.save();
+        steps.forEach((p, idx) => {
+          ctx.fillStyle = '#2563eb';
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.font = 'bold 11px Inter, sans-serif';
+          ctx.fillStyle = '#1d4ed8';
+          ctx.fillText(idx === 0 ? '1' : idx === 1 ? '2' : '3', p.x + 7, p.y - 6);
+        });
+        ctx.restore();
+
+        if (curPt) {
+          if (TWO_TAP_OR_DRAG_SHAPES.has(st.activeShapeType) && steps.length === 1) {
+            renderShapeObject(ctx, {
+              id: '__preview_2tap__',
+              type: 'shape',
+              shapeType: st.activeShapeType,
+              layerId: st.activeLayerId,
+              x: steps[0].x,
+              y: steps[0].y,
+              x2: curPt.x,
+              y2: curPt.y,
+              width: curPt.x - steps[0].x,
+              height: curPt.y - steps[0].y,
+              rotation: 0,
+              opacity: 0.78,
+              strokeColor: st.penColor,
+              fillColor: st.shapeFillColor,
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: 0,
+            });
+          } else if (st.activeShapeType === 'midpoint' && steps.length === 1) {
+            const mx = (steps[0].x + curPt.x) / 2;
+            const my = (steps[0].y + curPt.y) / 2;
+            ctx.save();
+            ctx.strokeStyle = '#7c3aed';
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(steps[0].x, steps[0].y);
+            ctx.lineTo(curPt.x, curPt.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#7c3aed';
+            ctx.beginPath();
+            ctx.arc(mx, my, 5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          } else if (st.activeShapeType === 'bisector' || st.activeShapeType === 'angle') {
+            if (steps.length === 1) {
+              ctx.save();
+              ctx.strokeStyle = st.penColor;
+              ctx.globalAlpha = 0.65;
+              ctx.setLineDash([5, 4]);
+              ctx.lineWidth = Math.max(1.5, st.shapeStrokeWidth * 0.85);
+              ctx.beginPath();
+              ctx.moveTo(steps[0].x, steps[0].y);
+              ctx.lineTo(curPt.x, curPt.y);
+              ctx.stroke();
+              ctx.restore();
+            } else if (steps.length === 2) {
+              renderShapeObject(ctx, {
+                id: '__preview_angle__',
+                type: 'shape',
+                shapeType: st.activeShapeType,
+                layerId: st.activeLayerId,
+                x: steps[0].x,
+                y: steps[0].y,
+                x2: steps[1].x,
+                y2: steps[1].y,
+                x3: curPt.x,
+                y3: curPt.y,
+                width: 0,
+                height: 0,
+                rotation: 0,
+                opacity: 0.82,
+                strokeColor: st.penColor,
+                fillColor: 'transparent',
+                strokeWidth: st.shapeStrokeWidth,
+                dash,
+                showMeasurements: true,
+                timestamp: 0,
+              });
+            }
+          }
+        }
+      }
+
       // Drag box preview (shape, marquee select, area eraser, region screenshot, crop-extract)
       const box = dragBoxRef.current;
       if (box) {
@@ -355,10 +589,11 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
             width: box.x2 - box.x1,
             height: box.y2 - box.y1,
             rotation: 0,
-            opacity: 0.9,
+            opacity: 0.88,
             strokeColor: st.penColor,
             fillColor: st.shapeFillColor,
             strokeWidth: st.shapeStrokeWidth,
+            dash,
             showMeasurements: st.shapeShowMeasurements,
             timestamp: 0,
           };
@@ -402,6 +637,59 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
           ctx.lineTo(lassoRef.current[i].x, lassoRef.current[i].y);
         }
         ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // GeoGebra magnetic snap target indicator & compact pill
+      if (st.activeTool === 'shape' && snapTargetRef.current) {
+        const snap = snapTargetRef.current;
+        const col = SNAP_COLORS[snap.kind];
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = 0.85;
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, 9, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        // Pill label
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const tw = ctx.measureText(snap.label).width;
+        const px = snap.x + 12;
+        const py = snap.y - 24;
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.roundRect(px, py, tw + 12, 19, 6);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(snap.label, px + 6, py + 13);
+        ctx.restore();
+      }
+
+      // Live Eraser cursor circle
+      if (
+        st.activeTool === 'eraser' &&
+        st.eraserMode !== 'area' &&
+        st.eraserMode !== 'lasso' &&
+        hoverWorldRef.current
+      ) {
+        const h = hoverWorldRef.current;
+        ctx.save();
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, st.eraserSize, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
@@ -459,16 +747,69 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     };
   };
 
+  const ensureAutoPoint = (pt: Point, st: ReturnType<typeof useBoardStore.getState>, existing: Page['objects']) => {
+    const hasPoint = existing.some(
+      (o) =>
+        o.type === 'shape' &&
+        (o.shapeType === 'point' || o.shapeType === 'midpoint' || o.shapeType === 'intersection') &&
+        Math.hypot(o.x - pt.x, o.y - pt.y) <= 10
+    );
+    if (hasPoint) return null;
+    return {
+      id: uid('pt'),
+      type: 'shape' as const,
+      shapeType: 'point' as const,
+      layerId: st.activeLayerId,
+      x: pt.x,
+      y: pt.y,
+      width: 0,
+      height: 0,
+      rotation: 0,
+      opacity: 1,
+      strokeColor: st.penColor,
+      fillColor: st.penColor,
+      strokeWidth: Math.max(2.5, st.shapeStrokeWidth),
+      label: getNextPointLabel(existing),
+      timestamp: Date.now(),
+    };
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent) => {
+    if (isSecondary) return;
+    const world = toWorld(e.clientX, e.clientY);
+    const pt = page.objects.find(
+      (o) =>
+        o.type === 'shape' &&
+        (o.shapeType === 'point' || o.shapeType === 'midpoint' || o.shapeType === 'intersection') &&
+        Math.hypot(o.x - world.x, o.y - world.y) <= 20
+    );
+    if (pt && pt.type === 'shape') {
+      const next = window.prompt('Đổi tên điểm (VD: A, B, M, H, O):', pt.label ?? '');
+      if (next !== null) {
+        useBoardStore.getState().updateObject(pt.id, { label: next.trim() });
+      }
+    }
+  };
+
   const handlePointerDown = (e: React.PointerEvent) => {
     if (isSecondary) return;
     const st = useBoardStore.getState();
+
+    // iPad/tablet "Chỉ bút" mode: let finger touch scroll natively without drawing
+    if (
+      st.touchOnlyScroll &&
+      e.pointerType === 'touch' &&
+      (st.activeTool === 'pen' || st.activeTool === 'eraser' || st.activeTool === 'shape')
+    ) {
+      return;
+    }
 
     // Activate this page immediately when the user starts interacting with it
     if (page.id !== st.lesson.activePageId) {
       st.setActivePage(page.id);
     }
 
-    // Palm rejection: ignore touch when stylus is active or touchToDraw disabled for pen tool
+    // Palm rejection: ignore touch when stylus is active
     if (e.pointerType === 'pen') activePenPointerRef.current = e.pointerId;
     if (st.settings.palmRejection && e.pointerType === 'touch' && activePenPointerRef.current !== null) {
       return;
@@ -476,10 +817,11 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
 
     const native = e.nativeEvent;
     const world = toWorld(e.clientX, e.clientY);
+    hoverWorldRef.current = world;
 
     // Curtain drag
     if (st.curtainActive && st.activeTool === 'curtain') {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(e.currentTarget, e.pointerId);
       isDrawingRef.current = true;
       st.setCurtain(true, Math.max(0.05, Math.min(0.95, 1 - world.y / pageH)));
       return;
@@ -487,7 +829,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
 
     // Spotlight move
     if (st.spotlightActive && st.activeTool === 'spotlight') {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(e.currentTarget, e.pointerId);
       isDrawingRef.current = true;
       st.setSpotlight(true, { ...st.spotlightPos, x: world.x, y: world.y });
       return;
@@ -496,7 +838,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     // Bounded Pan mode (middle button, spacebar, or hand tool) via parent scroller
     if (e.button === 1 || spaceHeldRef.current || st.activeTool === 'hand') {
       const scroller = (e.currentTarget as HTMLElement).closest('[data-doc-scroller="true"]') as HTMLElement | null;
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(e.currentTarget, e.pointerId);
       panStartRef.current = {
         sx: e.clientX,
         sy: e.clientY,
@@ -543,14 +885,327 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // ======== GEOGEBRA INTERACTIVE SHAPE CONSTRUCTIONS ========
+    if (st.activeTool === 'shape') {
+      const curPage = st.getActivePage();
+      const dash = lineStyleToDash(st.shapeLineStyle);
+      const snap = findSnapTarget(world.x, world.y, curPage.objects, 18);
+      snapTargetRef.current = snap;
+      const pt: Point = snap ? { x: snap.x, y: snap.y } : world;
+      const sType = st.activeShapeType;
+
+      // 1) Single-tap Point (NO dragging required!)
+      if (sType === 'point') {
+        st.addObject({
+          id: uid('pt'),
+          type: 'shape',
+          shapeType: 'point',
+          layerId: st.activeLayerId,
+          x: pt.x,
+          y: pt.y,
+          width: 0,
+          height: 0,
+          rotation: 0,
+          opacity: 1,
+          strokeColor: st.penColor,
+          fillColor: st.penColor,
+          strokeWidth: Math.max(2.5, st.shapeStrokeWidth),
+          label: st.shapeAutoLabel ? getNextPointLabel(curPage.objects) : undefined,
+          timestamp: Date.now(),
+        });
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 2) Single-tap Intersection (auto-snaps to nearest crossing of 2 lines/circles!)
+      if (sType === 'intersection') {
+        const ints = findAllIntersections(curPage.objects);
+        let best: Point | null = null;
+        let bestD = 32;
+        for (const p of ints) {
+          const d = Math.hypot(p.x - world.x, p.y - world.y);
+          if (d <= bestD) {
+            bestD = d;
+            best = p;
+          }
+        }
+        if (best) {
+          const lbl = getNextPointLabel(curPage.objects);
+          st.addObject({
+            id: uid('int'),
+            type: 'shape',
+            shapeType: 'intersection',
+            layerId: st.activeLayerId,
+            x: best.x,
+            y: best.y,
+            width: 0,
+            height: 0,
+            rotation: 0,
+            opacity: 1,
+            strokeColor: '#ea580c',
+            fillColor: '#ea580c',
+            strokeWidth: Math.max(2.5, st.shapeStrokeWidth),
+            label: lbl,
+            timestamp: Date.now(),
+          });
+          st.pushToast(`Đã lấy giao điểm ${lbl}`, 'success');
+        } else {
+          st.pushToast('Chạm gần giao điểm của 2 đường để lấy điểm', 'info');
+        }
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 3) Midpoint: 1-tap directly on a segment, OR 2-tap between any two points
+      if (sType === 'midpoint') {
+        if (geoStepPointsRef.current.length === 0) {
+          const nearLine = findNearestLinearObject(world.x, world.y, curPage.objects, 18);
+          if (nearLine) {
+            const mx = (nearLine.x1 + nearLine.x2) / 2;
+            const my = (nearLine.y1 + nearLine.y2) / 2;
+            const lbl = getNextPointLabel(curPage.objects);
+            st.addObject({
+              id: uid('mid'),
+              type: 'shape',
+              shapeType: 'midpoint',
+              layerId: st.activeLayerId,
+              x: mx,
+              y: my,
+              x2: mx,
+              y2: my,
+              width: 0,
+              height: 0,
+              rotation: 0,
+              opacity: 1,
+              strokeColor: '#7c3aed',
+              fillColor: '#7c3aed',
+              strokeWidth: st.shapeStrokeWidth,
+              label: lbl,
+              timestamp: Date.now(),
+            });
+            st.pushToast(`Đã lấy trung điểm ${lbl}`, 'success');
+          } else {
+            geoStepPointsRef.current = [pt];
+            st.pushToast('Chạm điểm thứ 2 để lấy trung điểm', 'info');
+          }
+        } else {
+          const p0 = geoStepPointsRef.current[0];
+          geoStepPointsRef.current = [];
+          const mx = (p0.x + pt.x) / 2;
+          const my = (p0.y + pt.y) / 2;
+          const lbl = getNextPointLabel(curPage.objects);
+          st.addObject({
+            id: uid('mid'),
+            type: 'shape',
+            shapeType: 'midpoint',
+            layerId: st.activeLayerId,
+            x: mx,
+            y: my,
+            x2: mx,
+            y2: my,
+            width: 0,
+            height: 0,
+            rotation: 0,
+            opacity: 1,
+            strokeColor: '#7c3aed',
+            fillColor: '#7c3aed',
+            strokeWidth: st.shapeStrokeWidth,
+            label: lbl,
+            timestamp: Date.now(),
+          });
+          st.pushToast(`Đã lấy trung điểm ${lbl}`, 'success');
+        }
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 4) Perpendicular / Parallel: Tap 1 selects reference line -> Tap 2 picks point
+      if (sType === 'perpendicular' || sType === 'parallel') {
+        if (!geoRefLineRef.current) {
+          const near = findNearestLinearObject(world.x, world.y, curPage.objects, 22);
+          if (near) {
+            geoRefLineRef.current = near;
+            st.pushToast(
+              sType === 'perpendicular'
+                ? 'Đã chọn đường chuẩn. Chạm 1 điểm để kẻ đường vuông góc!'
+                : 'Đã chọn đường chuẩn. Chạm 1 điểm để kẻ đường song song!',
+              'info'
+            );
+          } else {
+            st.pushToast('Chạm vào một đường thẳng / đoạn thẳng có sẵn trước!', 'warning');
+          }
+        } else {
+          const ref = geoRefLineRef.current;
+          geoRefLineRef.current = null;
+          if (sType === 'perpendicular') {
+            const g = computePerpendicularFromLine(ref.x1, ref.y1, ref.x2, ref.y2, pt);
+            const perpObj: ShapeObject = {
+              id: uid('perp'),
+              type: 'shape',
+              shapeType: 'perpendicular',
+              layerId: st.activeLayerId,
+              x: g.ax,
+              y: g.ay,
+              x2: g.bx,
+              y2: g.by,
+              x3: g.foot.x,
+              y3: g.foot.y,
+              width: g.bx - g.ax,
+              height: g.by - g.ay,
+              rotation: 0,
+              opacity: 1,
+              strokeColor: st.penColor,
+              fillColor: 'transparent',
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              lineStyle: st.shapeLineStyle,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: Date.now(),
+            };
+            if (st.shapeAutoLabel) {
+              const footPt = ensureAutoPoint(g.foot, st, curPage.objects);
+              st.commitStrokesBatch((strokes, objects) => ({
+                strokes,
+                objects: footPt ? [...objects, perpObj, footPt] : [...objects, perpObj],
+              }));
+            } else {
+              st.addObject(perpObj);
+            }
+          } else {
+            const g = computeParallelFromLine(ref.x1, ref.y1, ref.x2, ref.y2, pt);
+            st.addObject({
+              id: uid('para'),
+              type: 'shape',
+              shapeType: 'parallel',
+              layerId: st.activeLayerId,
+              x: g.ax,
+              y: g.ay,
+              x2: g.bx,
+              y2: g.by,
+              width: g.bx - g.ax,
+              height: g.by - g.ay,
+              rotation: 0,
+              opacity: 1,
+              strokeColor: st.penColor,
+              fillColor: 'transparent',
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              lineStyle: st.shapeLineStyle,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: Date.now(),
+            });
+          }
+        }
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 5) Exact 3-tap Angle / Angle Bisector (A -> Vertex B -> C)
+      if (sType === 'bisector' || sType === 'angle') {
+        const nextSteps = [...geoStepPointsRef.current, pt];
+        if (nextSteps.length < 3) {
+          geoStepPointsRef.current = nextSteps;
+          if (nextSteps.length === 1) st.pushToast('Chạm đỉnh góc (điểm thứ 2)', 'info');
+          else st.pushToast('Chạm điểm thứ 3 để hoàn thành!', 'info');
+        } else {
+          const [A, B, C] = nextSteps;
+          geoStepPointsRef.current = [];
+          st.addObject({
+            id: uid(sType),
+            type: 'shape',
+            shapeType: sType,
+            layerId: st.activeLayerId,
+            x: A.x,
+            y: A.y,
+            x2: B.x,
+            y2: B.y,
+            x3: C.x,
+            y3: C.y,
+            width: 0,
+            height: 0,
+            rotation: 0,
+            opacity: 1,
+            strokeColor: st.penColor,
+            fillColor: 'transparent',
+            strokeWidth: st.shapeStrokeWidth,
+            dash,
+            lineStyle: st.shapeLineStyle,
+            showMeasurements: st.shapeShowMeasurements,
+            timestamp: Date.now(),
+          });
+        }
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 6) Hybrid 2-tap OR click-drag for segment / line / ray / vector / double-arrow
+      if (TWO_TAP_OR_DRAG_SHAPES.has(sType)) {
+        if (geoStepPointsRef.current.length === 1) {
+          const p1 = geoStepPointsRef.current[0];
+          geoStepPointsRef.current = [];
+          if (Math.hypot(pt.x - p1.x, pt.y - p1.y) > 4) {
+            const shapeObj: ShapeObject = {
+              id: uid('shape'),
+              type: 'shape',
+              shapeType: sType,
+              layerId: st.activeLayerId,
+              x: p1.x,
+              y: p1.y,
+              x2: pt.x,
+              y2: pt.y,
+              width: pt.x - p1.x,
+              height: pt.y - p1.y,
+              rotation: 0,
+              opacity: 1,
+              strokeColor: st.penColor,
+              fillColor: st.shapeFillColor,
+              strokeWidth: st.shapeStrokeWidth,
+              dash,
+              lineStyle: st.shapeLineStyle,
+              showMeasurements: st.shapeShowMeasurements,
+              timestamp: Date.now(),
+            };
+            if (st.shapeAutoLabel && (sType === 'segment' || sType === 'vector')) {
+              const extras: Page['objects'] = [];
+              const ptA = ensureAutoPoint(p1, st, curPage.objects);
+              if (ptA) extras.push(ptA);
+              const ptB = ensureAutoPoint(pt, st, [...curPage.objects, ...extras]);
+              if (ptB) extras.push(ptB);
+              st.commitStrokesBatch((strokes, objects) => ({
+                strokes,
+                objects: [...objects, shapeObj, ...extras],
+              }));
+            } else {
+              st.addObject(shapeObj);
+            }
+          }
+          scheduleActiveDraw();
+          return;
+        }
+        // Start potential drag OR 1st tap
+        safeSetPointerCapture(e.currentTarget, e.pointerId);
+        isDrawingRef.current = true;
+        dragBoxRef.current = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+        scheduleActiveDraw();
+        return;
+      }
+
+      // 7) Standard drag box shapes (with magnetic snap!)
+      safeSetPointerCapture(e.currentTarget, e.pointerId);
+      isDrawingRef.current = true;
+      dragBoxRef.current = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+      scheduleActiveDraw();
+      return;
+    }
+
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     isDrawingRef.current = true;
 
     if (st.activeTool === 'pen') {
       const pt = makePoint(native, st);
       activePointsRef.current = [pt];
       scheduleActiveDraw();
-    } else if (st.activeTool === 'shape' || st.activeTool === 'region-shot' || st.activeTool === 'crop-extract') {
+    } else if (st.activeTool === 'region-shot' || st.activeTool === 'crop-extract') {
       dragBoxRef.current = { x1: world.x, y1: world.y, x2: world.x, y2: world.y };
       scheduleActiveDraw();
     } else if (st.activeTool === 'eraser') {
@@ -559,9 +1214,23 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       } else if (st.eraserMode === 'lasso') {
         lassoRef.current = [world];
       } else {
-        const res = eraseAtPoint(st.eraserMode, page.strokes, page.objects, world.x, world.y, st.eraserSize);
+        const curPage = st.getActivePage();
+        eraserBeforeRef.current = { strokes: curPage.strokes, objects: curPage.objects };
+        eraserDirtyRef.current = false;
+        lastErasePosRef.current = world;
+        const res = eraseAlongSegment(
+          st.eraserMode,
+          curPage.strokes,
+          curPage.objects,
+          world.x,
+          world.y,
+          world.x,
+          world.y,
+          st.eraserSize
+        );
         if (res.changed) {
-          st.commitStrokesBatch(() => ({ strokes: res.strokes, objects: res.objects }));
+          eraserDirtyRef.current = true;
+          st.previewReplacePageData(res.strokes, res.objects);
         }
       }
       scheduleActiveDraw();
@@ -581,7 +1250,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
         }
       }
       // Hit test existing selection or items via spatial index
-      const hits = spatialRef.current.queryPoint(world.x, world.y, 8);
+      const hits = spatialRef.current.queryPoint(world.x, world.y, 10);
       const hitObj = hits.find((h) => h.kind === 'object');
       const hitSt = hits.find((h) => h.kind === 'stroke');
       if (hitObj) {
@@ -605,6 +1274,8 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
   const handlePointerMove = (e: React.PointerEvent) => {
     if (isSecondary) return;
     const st = useBoardStore.getState();
+    const world = toWorld(e.clientX, e.clientY);
+    hoverWorldRef.current = world;
 
     if (panStartRef.current) {
       const p = panStartRef.current;
@@ -615,8 +1286,16 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       return;
     }
 
-    if (!isDrawingRef.current) return;
-    const world = toWorld(e.clientX, e.clientY);
+    // Update hover snap target / eraser cursor even when pointer is NOT pressed
+    if (!isDrawingRef.current) {
+      if (st.activeTool === 'shape') {
+        snapTargetRef.current = findSnapTarget(world.x, world.y, page.objects, 18);
+        scheduleActiveDraw();
+      } else if (st.activeTool === 'eraser') {
+        scheduleActiveDraw();
+      }
+      return;
+    }
 
     if (st.curtainActive && st.activeTool === 'curtain') {
       st.setCurtain(true, Math.max(0.05, Math.min(0.95, 1 - world.y / pageH)));
@@ -628,7 +1307,9 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     }
 
     if (st.activeTool === 'pen') {
-      const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [e.nativeEvent];
+      // Safari fix: getCoalescedEvents() may return an empty array!
+      const rawCoalesced = e.nativeEvent.getCoalescedEvents?.();
+      const coalesced = rawCoalesced && rawCoalesced.length > 0 ? rawCoalesced : [e.nativeEvent];
       for (const ev of coalesced) {
         const raw = makePoint(ev, st);
         const prev = activePointsRef.current[activePointsRef.current.length - 1];
@@ -638,7 +1319,16 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
         }
       }
       scheduleActiveDraw();
-    } else if (st.activeTool === 'shape' || st.activeTool === 'region-shot' || st.activeTool === 'crop-extract') {
+    } else if (st.activeTool === 'shape') {
+      const snap = findSnapTarget(world.x, world.y, page.objects, 18);
+      snapTargetRef.current = snap;
+      const pt = snap ? { x: snap.x, y: snap.y } : world;
+      if (dragBoxRef.current) {
+        dragBoxRef.current.x2 = pt.x;
+        dragBoxRef.current.y2 = pt.y;
+      }
+      scheduleActiveDraw();
+    } else if (st.activeTool === 'region-shot' || st.activeTool === 'crop-extract') {
       if (dragBoxRef.current) {
         dragBoxRef.current.x2 = world.x;
         dragBoxRef.current.y2 = world.y;
@@ -654,10 +1344,23 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
         scheduleActiveDraw();
       } else {
         const curPage = st.getActivePage();
-        const res = eraseAtPoint(st.eraserMode, curPage.strokes, curPage.objects, world.x, world.y, st.eraserSize);
+        const prev = lastErasePosRef.current ?? world;
+        lastErasePosRef.current = world;
+        const res = eraseAlongSegment(
+          st.eraserMode,
+          curPage.strokes,
+          curPage.objects,
+          prev.x,
+          prev.y,
+          world.x,
+          world.y,
+          st.eraserSize
+        );
         if (res.changed) {
-          st.commitStrokesBatch(() => ({ strokes: res.strokes, objects: res.objects }));
+          eraserDirtyRef.current = true;
+          st.previewReplacePageData(res.strokes, res.objects);
         }
+        scheduleActiveDraw();
       }
     } else if (st.activeTool === 'lasso-select') {
       lassoRef.current.push(world);
@@ -687,6 +1390,12 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     }
   };
 
+  const handlePointerLeave = () => {
+    hoverWorldRef.current = null;
+    snapTargetRef.current = null;
+    scheduleActiveDraw();
+  };
+
   const handlePointerUp = (e: React.PointerEvent) => {
     if (isSecondary) return;
     const st = useBoardStore.getState();
@@ -699,12 +1408,7 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
 
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
-
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
+    safeReleasePointerCapture(e.currentTarget, e.pointerId);
 
     if (st.activeTool === 'pen' && activePointsRef.current.length > 0) {
       const rawPts = activePointsRef.current;
@@ -762,11 +1466,23 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
     } else if (st.activeTool === 'shape' && dragBoxRef.current) {
       const box = dragBoxRef.current;
       dragBoxRef.current = null;
-      if (Math.hypot(box.x2 - box.x1, box.y2 - box.y1) > 4) {
-        st.addObject({
+      const dist = Math.hypot(box.x2 - box.x1, box.y2 - box.y1);
+      const sType = st.activeShapeType;
+      const dash = lineStyleToDash(st.shapeLineStyle);
+
+      if (TWO_TAP_OR_DRAG_SHAPES.has(sType) && dist <= 8) {
+        // User tapped rather than dragged -> enter 2-tap mode!
+        geoStepPointsRef.current = [{ x: box.x1, y: box.y1 }];
+        scheduleActiveDraw();
+        return;
+      }
+
+      if (dist > 4) {
+        const curPage = st.getActivePage();
+        const shapeObj: ShapeObject = {
           id: uid('shape'),
           type: 'shape',
-          shapeType: st.activeShapeType,
+          shapeType: sType,
           layerId: st.activeLayerId,
           x: box.x1,
           y: box.y1,
@@ -779,9 +1495,24 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
           strokeColor: st.penColor,
           fillColor: st.shapeFillColor,
           strokeWidth: st.shapeStrokeWidth,
+          dash,
+          lineStyle: st.shapeLineStyle,
           showMeasurements: st.shapeShowMeasurements,
           timestamp: Date.now(),
-        });
+        };
+        if (st.shapeAutoLabel && (sType === 'segment' || sType === 'vector')) {
+          const extras: Page['objects'] = [];
+          const ptA = ensureAutoPoint({ x: box.x1, y: box.y1 }, st, curPage.objects);
+          if (ptA) extras.push(ptA);
+          const ptB = ensureAutoPoint({ x: box.x2, y: box.y2 }, st, [...curPage.objects, ...extras]);
+          if (ptB) extras.push(ptB);
+          st.commitStrokesBatch((strokes, objects) => ({
+            strokes,
+            objects: [...objects, shapeObj, ...extras],
+          }));
+        } else {
+          st.addObject(shapeObj);
+        }
       }
       scheduleActiveDraw();
     } else if ((st.activeTool === 'region-shot' || st.activeTool === 'crop-extract') && dragBoxRef.current) {
@@ -838,6 +1569,13 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
         const poly = lassoRef.current;
         lassoRef.current = [];
         st.commitStrokesBatch((strokes, objects) => eraseByLasso(strokes, objects, poly));
+      } else {
+        if (eraserDirtyRef.current && eraserBeforeRef.current) {
+          st.commitEraseHistory(eraserBeforeRef.current);
+        }
+        eraserBeforeRef.current = null;
+        eraserDirtyRef.current = false;
+        lastErasePosRef.current = null;
       }
       scheduleActiveDraw();
     } else if (st.activeTool === 'lasso-select' && lassoRef.current.length > 2) {
@@ -878,7 +1616,13 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
           ? 'cursor-default'
           : activeTool === 'text'
             ? 'cursor-text'
-            : 'cursor-crosshair';
+            : activeTool === 'eraser'
+              ? 'cursor-none'
+              : 'cursor-crosshair';
+
+  const allowTouchScroll =
+    activeTool === 'hand' ||
+    (touchOnlyScroll && (activeTool === 'pen' || activeTool === 'eraser' || activeTool === 'shape'));
 
   if (isSecondary) {
     return (
@@ -906,11 +1650,17 @@ export const BoardCanvas: React.FC<Props> = ({ page, isSecondary = false }) => {
       ref={stageRef}
       data-board-stage="true"
       data-page-id={page.id}
-      style={{ width: Math.round(pageW * zoom), height: Math.round(pageH * zoom) }}
+      style={{
+        width: Math.round(pageW * zoom),
+        height: Math.round(pageH * zoom),
+        touchAction: allowTouchScroll ? 'pan-x pan-y' : 'none',
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onPointerLeave={handlePointerLeave}
+      onDoubleClick={handleDoubleClick}
       onContextMenu={(e) => e.preventDefault()}
       className={`relative shrink-0 rounded-[2px] bg-white shadow-[0_6px_28px_rgba(15,23,42,0.10)] ring-1 transition-shadow ${
         isActivePage ? 'ring-blue-400/50' : 'ring-slate-200/90'

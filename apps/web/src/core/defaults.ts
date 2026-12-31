@@ -206,7 +206,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 
 export const DEFAULT_WORKSPACE: WorkspaceLayout = {
   showTopToolbar: true,
-  showLeftSidebar: true,
+  showLeftSidebar: typeof window !== 'undefined' ? window.innerWidth >= 900 : true,
   showRightPanel: false,
   showStatusBar: false,
   toolbarDocked: true,

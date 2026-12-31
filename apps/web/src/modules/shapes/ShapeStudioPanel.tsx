@@ -11,6 +11,8 @@ export const ShapeStudioPanel: React.FC = () => {
   const shapeFillColor = useBoardStore((s) => s.shapeFillColor);
   const shapeStrokeWidth = useBoardStore((s) => s.shapeStrokeWidth);
   const shapeShowMeasurements = useBoardStore((s) => s.shapeShowMeasurements);
+  const shapeLineStyle = useBoardStore((s) => s.shapeLineStyle);
+  const shapeAutoLabel = useBoardStore((s) => s.shapeAutoLabel);
   const setShapeStyle = useBoardStore((s) => s.setShapeStyle);
   const penColor = useBoardStore((s) => s.penColor);
   const setPenStyle = useBoardStore((s) => s.setPenStyle);
@@ -18,7 +20,7 @@ export const ShapeStudioPanel: React.FC = () => {
   return (
     <div className="p-3 space-y-4 text-xs">
       <div>
-        <h3 className="font-semibold text-slate-800 mb-2">Chọn hình để vẽ lên bảng (kéo thả trên Canvas)</h3>
+        <h3 className="font-semibold text-slate-800 mb-2">Chọn hình học (chạm / kéo thả trực tiếp trên Canvas)</h3>
         <div className="grid grid-cols-3 gap-1.5">
           {SHAPE_LIST.map((st) => (
             <button
@@ -39,6 +41,28 @@ export const ShapeStudioPanel: React.FC = () => {
 
       <div className="border-t border-slate-200 pt-3 space-y-2.5">
         <h3 className="font-semibold text-slate-800">Thuộc tính hình</h3>
+        <div className="flex items-center gap-1.5">
+          <span className="text-slate-500 mr-1">Kiểu nét:</span>
+          {([
+            ['solid', 'Nét liền'],
+            ['dashed', 'Nét đứt'],
+            ['dotted', 'Nét chấm'],
+          ] as const).map(([val, lbl]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => setShapeStyle({ lineStyle: val })}
+              className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                shapeLineStyle === val
+                  ? 'border-blue-600 bg-blue-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+
         <div className="grid grid-cols-2 gap-2">
           <label className="flex flex-col gap-1">
             <span className="text-slate-500">Màu viền</span>
@@ -82,6 +106,15 @@ export const ShapeStudioPanel: React.FC = () => {
             value={shapeStrokeWidth}
             onChange={(e) => setShapeStyle({ strokeWidth: Number(e.target.value) })}
           />
+        </label>
+
+        <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={shapeAutoLabel}
+            onChange={(e) => setShapeStyle({ autoLabel: e.target.checked })}
+          />
+          Tự động đặt tên điểm (A, B, C...)
         </label>
 
         <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
